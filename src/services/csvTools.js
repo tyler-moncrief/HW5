@@ -9,6 +9,66 @@ const COL_NOTE = 'Use the exact column name as it appears in the [CSV columns: .
 
 export const CSV_TOOL_DECLARATIONS = [
   {
+    name: 'generateImage',
+    description:
+      'Generate an image from a text prompt. If the user attached an anchor/reference image, use it as guidance for style/composition.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        prompt: {
+          type: 'STRING',
+          description: 'Detailed text prompt describing the desired generated image.',
+        },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'plot_metric_vs_time',
+    description:
+      'Plot any numeric channel video field (for example view_count, like_count, comment_count) against release date/time.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        metric: {
+          type: 'STRING',
+          description: 'Numeric field name to plot on Y-axis (example: view_count).',
+        },
+      },
+      required: ['metric'],
+    },
+  },
+  {
+    name: 'play_video',
+    description:
+      'Select and open a video from loaded channel JSON. Supports title intent (e.g., asbestos), ordinal intent (first/second/third), and most_viewed.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'User intent for which video to play, like "asbestos", "first video", or "most viewed".',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'compute_stats_json',
+    description:
+      'Compute mean, median, std, min, and max for any numeric field in channel JSON data (for example view_count, like_count, comment_count, duration).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        field: {
+          type: 'STRING',
+          description: 'Numeric field to summarize (example: view_count, like_count, comment_count, duration).',
+        },
+      },
+      required: ['field'],
+    },
+  },
+  {
     name: 'compute_column_stats',
     description:
       'Compute descriptive statistics (mean, median, std, min, max, count) for a numeric column. ' + COL_NOTE,

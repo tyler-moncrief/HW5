@@ -3,7 +3,8 @@ import { CSV_TOOL_DECLARATIONS } from './csvTools';
 
 const genAI = new GoogleGenerativeAI(process.env.REACT_APP_GEMINI_API_KEY || '');
 
-const MODEL = 'gemini-2.0-flash';
+const MODEL = 'gemini-2.5-flash';
+const IMAGE_MODEL = 'gemini-2.5-flash-image-preview';
 
 const SEARCH_TOOL = { googleSearch: {} };
 const CODE_EXEC_TOOL = { codeExecution: {} };
@@ -23,6 +24,41 @@ async function loadSystemPrompt() {
   return cachedPrompt;
 }
 
+export const generateImageWithAnchor = async (prompt, anchorImage = null) => {
+  const model = genAI.getGenerativeModel({ model: IMAGE_MODEL });
+  const parts = [
+    { text: `Generate an image based on this prompt: ${prompt}` },
+  ];
+
+  if (anchorImage?.data) {
+    parts.push({
+      inlineData: {
+        mimeType: anchorImage.mimeType || 'image/png',
+        data: anchorImage.data,
+      },
+    });
+  }
+
+  const response = await model.generateContent({
+    contents: [{ role: 'user', parts }],
+  });
+
+  const candidates = response.response?.candidates || [];
+  for (const candidate of candidates) {
+    const contentParts = candidate?.content?.parts || [];
+    const imagePart = contentParts.find(
+      (part) => part.inlineData?.mimeType?.startsWith('image/') && part.inlineData?.data
+    );
+    if (imagePart) {
+      return {
+        mimeType: imagePart.inlineData.mimeType,
+        data: imagePart.inlineData.data,
+      };
+    }
+  }
+  throw new Error('Image generation returned no image.');
+};
+
 // Yields:
 //   { type: 'text', text }           — streaming text chunks
 //   { type: 'fullResponse', parts }  — when code was executed; replaces streamed text
@@ -33,8 +69,20 @@ async function loadSystemPrompt() {
 // useCodeExecution: pass true to use codeExecution tool (CSV/analysis),
 //                   false (default) to use googleSearch tool.
 // Note: Gemini does not support both tools simultaneously.
-export const streamChat = async function* (history, newMessage, imageParts = [], useCodeExecution = false) {
+export const streamChat = async function* (
+  history,
+  newMessage,
+  imageParts = [],
+  useCodeExecution = false,
+  userProfile = null
+) {
   const systemInstruction = await loadSystemPrompt();
+  const profileInstruction =
+    userProfile && userProfile.username
+      ? `\n\nCurrent logged-in user profile:\n- username: ${userProfile.username}\n- firstName: ${
+          userProfile.firstName || ''
+        }\n- lastName: ${userProfile.lastName || ''}\n- displayName: ${userProfile.displayName || userProfile.username}`
+      : '';
   const tools = useCodeExecution ? [CODE_EXEC_TOOL] : [SEARCH_TOOL];
   const model = genAI.getGenerativeModel({
     model: MODEL,
@@ -50,7 +98,9 @@ export const streamChat = async function* (history, newMessage, imageParts = [],
     ? [
         {
           role: 'user',
-          parts: [{ text: `Follow these instructions in every response:\n\n${systemInstruction}` }],
+          parts: [
+            { text: `Follow these instructions in every response:\n\n${systemInstruction}${profileInstruction}` },
+          ],
         },
         { role: 'model', parts: [{ text: "Got it! I'll follow those instructions." }] },
         ...baseHistory,
@@ -128,8 +178,14 @@ export const streamChat = async function* (history, newMessage, imageParts = [],
 // executeFn(toolName, args) → plain JS object with the result
 // Returns the final text response from the model.
 
-export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeFn) => {
+export const chatWithCsvTools = async (history, newMessage, csvHeaders, userProfile, executeFn) => {
   const systemInstruction = await loadSystemPrompt();
+  const profileInstruction =
+    userProfile && userProfile.username
+      ? `\n\nCurrent logged-in user profile:\n- username: ${userProfile.username}\n- firstName: ${
+          userProfile.firstName || ''
+        }\n- lastName: ${userProfile.lastName || ''}\n- displayName: ${userProfile.displayName || userProfile.username}`
+      : '';
   const model = genAI.getGenerativeModel({
     model: MODEL,
     tools: [{ functionDeclarations: CSV_TOOL_DECLARATIONS }],
@@ -144,7 +200,9 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
     ? [
         {
           role: 'user',
-          parts: [{ text: `Follow these instructions in every response:\n\n${systemInstruction}` }],
+          parts: [
+            { text: `Follow these instructions in every response:\n\n${systemInstruction}${profileInstruction}` },
+          ],
         },
         { role: 'model', parts: [{ text: "Got it! I'll follow those instructions." }] },
         ...baseHistory,
@@ -162,6 +220,7 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
 
   // Accumulate chart payloads and a log of every tool call made
   const charts = [];
+  const generatedImages = [];
   const toolCalls = [];
 
   // Function-calling loop (Gemini may chain multiple tool calls)
@@ -172,15 +231,27 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
 
     const { name, args } = funcCall.functionCall;
     console.log('[CSV Tool]', name, args);
-    const toolResult = executeFn(name, args);
+    const toolResult = await Promise.resolve(executeFn(name, args));
     console.log('[CSV Tool result]', toolResult);
 
     // Log the call for persistence
-    toolCalls.push({ name, args, result: toolResult });
+    const safeResult =
+      toolResult?._generatedImage
+        ? {
+            _generatedImage: {
+              mimeType: toolResult._generatedImage.mimeType,
+              bytes: toolResult._generatedImage.data?.length || 0,
+            },
+          }
+        : toolResult;
+    toolCalls.push({ name, args, result: safeResult });
 
     // Capture chart payloads so the UI can render them
     if (toolResult?._chartType) {
       charts.push(toolResult);
+    }
+    if (toolResult?._generatedImage) {
+      generatedImages.push(toolResult._generatedImage);
     }
 
     response = (
@@ -190,5 +261,5 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
     ).response;
   }
 
-  return { text: response.text(), charts, toolCalls };
+  return { text: response.text(), charts, toolCalls, generatedImages };
 };

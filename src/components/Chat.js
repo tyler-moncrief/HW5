@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { streamChat, chatWithCsvTools, CODE_KEYWORDS } from '../services/gemini';
+import { streamChat, chatWithCsvTools, CODE_KEYWORDS, generateImageWithAnchor } from '../services/gemini';
 import { parseCsvToRows, executeTool, computeDatasetSummary, enrichWithEngagement, buildSlimCsv } from '../services/csvTools';
 import {
   getSessions,
@@ -11,6 +11,7 @@ import {
   loadMessages,
 } from '../services/mongoApi';
 import EngagementChart from './EngagementChart';
+import MetricVsTimeChart from './MetricVsTimeChart';
 import './Chat.css';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -26,6 +27,166 @@ const toBase64 = (str) => {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return btoa(binary);
+};
+
+const JSON_STORAGE_KEY = 'chatapp_session_json';
+
+const summarizeJson = (data) => {
+  if (!data) return 'No JSON loaded.';
+  const topLevelType = Array.isArray(data) ? 'array' : typeof data;
+  const topLevelKeys =
+    data && typeof data === 'object' && !Array.isArray(data)
+      ? Object.keys(data).slice(0, 20)
+      : [];
+  const videosCount = Array.isArray(data?.videos) ? data.videos.length : null;
+  return [
+    `Top-level type: ${topLevelType}`,
+    topLevelKeys.length ? `Top-level keys: ${topLevelKeys.join(', ')}` : '',
+    videosCount !== null ? `videos count: ${videosCount}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+};
+
+const loadJsonStore = () => {
+  try {
+    return JSON.parse(localStorage.getItem(JSON_STORAGE_KEY) || '{}');
+  } catch {
+    return {};
+  }
+};
+
+const saveJsonForSession = (sessionId, payload) => {
+  if (!sessionId) return;
+  const store = loadJsonStore();
+  if (payload) {
+    store[sessionId] = payload;
+  } else {
+    delete store[sessionId];
+  }
+  localStorage.setItem(JSON_STORAGE_KEY, JSON.stringify(store));
+};
+
+const loadJsonForSession = (sessionId) => {
+  if (!sessionId) return null;
+  const store = loadJsonStore();
+  return store[sessionId] || null;
+};
+
+const normalizeKey = (v) => String(v || '').toLowerCase().replace(/[\s_-]+/g, '');
+
+const resolveObjectKey = (obj, requestedKey) => {
+  if (!obj || !requestedKey) return requestedKey;
+  if (Object.prototype.hasOwnProperty.call(obj, requestedKey)) return requestedKey;
+  const target = normalizeKey(requestedKey);
+  return Object.keys(obj).find((k) => normalizeKey(k) === target) || requestedKey;
+};
+
+const extractChannelVideos = (jsonData) => {
+  if (!jsonData) return [];
+  if (Array.isArray(jsonData)) return jsonData;
+  if (Array.isArray(jsonData.videos)) return jsonData.videos;
+  return [];
+};
+
+const parseDurationToSeconds = (value) => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const s = String(value).trim();
+  if (!s) return null;
+  if (/^\d+(\.\d+)?$/.test(s)) return Number(s);
+  const parts = s.split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n))) return null;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return null;
+};
+
+const computeNumericStats = (values) => {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const median =
+    sorted.length % 2 === 0
+      ? (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2
+      : sorted[Math.floor(sorted.length / 2)];
+  const variance = values.reduce((acc, v) => acc + (v - mean) ** 2, 0) / values.length;
+  return {
+    count: values.length,
+    mean: Number(mean.toFixed(4)),
+    median: Number(median.toFixed(4)),
+    std: Number(Math.sqrt(variance).toFixed(4)),
+    min: Math.min(...values),
+    max: Math.max(...values),
+  };
+};
+
+const getVideoIdFromUrl = (url) => {
+  try {
+    const parsed = new URL(url);
+    const id = parsed.searchParams.get('v');
+    return id || null;
+  } catch {
+    return null;
+  }
+};
+
+const ordinalFromQuery = (query) => {
+  const q = String(query || '').toLowerCase();
+  const numMatch = q.match(/\b(\d+)(st|nd|rd|th)?\b/);
+  if (numMatch) return Number.parseInt(numMatch[1], 10);
+  const map = {
+    first: 1,
+    second: 2,
+    third: 3,
+    fourth: 4,
+    fifth: 5,
+    sixth: 6,
+    seventh: 7,
+    eighth: 8,
+    ninth: 9,
+    tenth: 10,
+    last: -1,
+  };
+  return Object.entries(map).find(([k]) => q.includes(k))?.[1] ?? null;
+};
+
+const pickVideoFromQuery = (videos, query) => {
+  if (!videos.length) return { video: null, reason: 'No videos available in loaded JSON.' };
+  const q = String(query || '').toLowerCase().trim();
+  if (!q) return { video: videos[0], reason: 'Defaulted to first video.' };
+
+  if (q.includes('most viewed')) {
+    const best = [...videos].sort((a, b) => Number(b.view_count || 0) - Number(a.view_count || 0))[0];
+    return { video: best, reason: 'Selected most viewed video.' };
+  }
+
+  const ord = ordinalFromQuery(q);
+  if (ord) {
+    const idx = ord === -1 ? videos.length - 1 : ord - 1;
+    if (idx >= 0 && idx < videos.length) {
+      return { video: videos[idx], reason: `Selected ${ord === -1 ? 'last' : `${ord}th`} video in list order.` };
+    }
+  }
+
+  const cleaned = q
+    .replace(/\b(play|open|the|a|an|video|please)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return { video: videos[0], reason: 'Selected first video.' };
+
+  const terms = cleaned.split(' ').filter(Boolean);
+  const scored = videos
+    .map((v) => {
+      const hay = `${v.title || ''} ${v.description || ''}`.toLowerCase();
+      const score = terms.reduce((acc, t) => (hay.includes(t) ? acc + 1 : acc), 0);
+      return { v, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  if (scored[0]?.score > 0) {
+    return { video: scored[0].v, reason: 'Matched video by title/description keywords.' };
+  }
+  return { video: videos[0], reason: 'No strong match; defaulted to first video.' };
 };
 
 const parseCSV = (text) => {
@@ -110,7 +271,13 @@ function StructuredParts({ parts }) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export default function Chat({ username, onLogout }) {
+export default function Chat({ user, onLogout }) {
+  const username = user?.username || '';
+  const firstName = user?.firstName || '';
+  const lastName = user?.lastName || '';
+  const fullName = `${firstName} ${lastName}`.trim();
+  const displayName = fullName || username;
+
   const [sessions, setSessions] = useState([]);
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -121,6 +288,12 @@ export default function Chat({ username, onLogout }) {
   const [sessionCsvHeaders, setSessionCsvHeaders] = useState(null); // headers for tool routing
   const [csvDataSummary, setCsvDataSummary] = useState(null);    // auto-computed column stats summary
   const [sessionSlimCsv, setSessionSlimCsv] = useState(null);   // key-columns CSV string sent directly to Gemini
+  const [jsonContext, setJsonContext] = useState(null); // pending JSON attachment chip
+  const [sessionJsonData, setSessionJsonData] = useState(null);
+  const [sessionJsonSummary, setSessionJsonSummary] = useState('');
+  const [jsonError, setJsonError] = useState('');
+  const [lightboxImage, setLightboxImage] = useState(null);
+  const [lightboxChart, setLightboxChart] = useState(null);
   const [streaming, setStreaming] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [openMenuId, setOpenMenuId] = useState(null);
@@ -159,6 +332,27 @@ export default function Chat({ username, onLogout }) {
   }, [activeSessionId]);
 
   useEffect(() => {
+    if (!activeSessionId) return;
+    const stored = loadJsonForSession(activeSessionId);
+    if (stored?.rawText) {
+      setSessionJsonData(stored.data || null);
+      setSessionJsonSummary(stored.summary || '');
+      setJsonContext({
+        name: stored.name || 'channel_data.json',
+        sizeBytes: stored.sizeBytes || stored.rawText.length,
+        rawText: stored.rawText,
+        base64: stored.base64 || toBase64(stored.rawText),
+        preview: stored.preview || stored.rawText.slice(0, 12000),
+      });
+    } else {
+      setSessionJsonData(null);
+      setSessionJsonSummary('');
+      setJsonContext(null);
+    }
+    setJsonError('');
+  }, [activeSessionId]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
@@ -179,6 +373,10 @@ export default function Chat({ username, onLogout }) {
     setCsvContext(null);
     setSessionCsvRows(null);
     setSessionCsvHeaders(null);
+    setJsonContext(null);
+    setSessionJsonData(null);
+    setSessionJsonSummary('');
+    saveJsonForSession('new', null);
   };
 
   const handleSelectSession = (sessionId) => {
@@ -189,6 +387,7 @@ export default function Chat({ username, onLogout }) {
     setCsvContext(null);
     setSessionCsvRows(null);
     setSessionCsvHeaders(null);
+    setJsonError('');
   };
 
   const handleDeleteSession = async (sessionId, e) => {
@@ -227,6 +426,7 @@ export default function Chat({ username, onLogout }) {
     const files = [...e.dataTransfer.files];
 
     const csvFiles = files.filter((f) => f.name.endsWith('.csv') || f.type === 'text/csv');
+    const jsonFiles = files.filter((f) => f.name.endsWith('.json') || f.type === 'application/json');
     const imageFiles = files.filter((f) => f.type.startsWith('image/'));
 
     if (csvFiles.length > 0) {
@@ -242,6 +442,37 @@ export default function Chat({ username, onLogout }) {
         setSessionCsvRows(rows);
         setCsvDataSummary(computeDatasetSummary(rows, headers));
         setSessionSlimCsv(buildSlimCsv(rows, headers));
+      }
+    }
+
+    if (jsonFiles.length > 0) {
+      const file = jsonFiles[0];
+      try {
+        const text = await fileToText(file);
+        const data = JSON.parse(text);
+        const summary = summarizeJson(data);
+        const payload = {
+          name: file.name,
+          sizeBytes: text.length,
+          rawText: text,
+          preview: text.slice(0, 12000),
+          base64: toBase64(text),
+          data,
+          summary,
+        };
+        setJsonContext({
+          name: payload.name,
+          sizeBytes: payload.sizeBytes,
+          rawText: payload.rawText,
+          preview: payload.preview,
+          base64: payload.base64,
+        });
+        setSessionJsonData(payload.data);
+        setSessionJsonSummary(payload.summary);
+        setJsonError('');
+        saveJsonForSession(activeSessionId || 'new', payload);
+      } catch {
+        setJsonError('Invalid JSON file. Please upload a valid .json file.');
       }
     }
 
@@ -262,6 +493,7 @@ export default function Chat({ username, onLogout }) {
     e.target.value = '';
 
     const csvFiles = files.filter((f) => f.name.endsWith('.csv') || f.type === 'text/csv');
+    const jsonFiles = files.filter((f) => f.name.endsWith('.json') || f.type === 'application/json');
     const imageFiles = files.filter((f) => f.type.startsWith('image/'));
 
     if (csvFiles.length > 0) {
@@ -275,6 +507,36 @@ export default function Chat({ username, onLogout }) {
         setSessionCsvRows(rows);
         setCsvDataSummary(computeDatasetSummary(rows, headers));
         setSessionSlimCsv(buildSlimCsv(rows, headers));
+      }
+    }
+    if (jsonFiles.length > 0) {
+      const file = jsonFiles[0];
+      try {
+        const text = await fileToText(file);
+        const data = JSON.parse(text);
+        const summary = summarizeJson(data);
+        const payload = {
+          name: file.name,
+          sizeBytes: text.length,
+          rawText: text,
+          preview: text.slice(0, 12000),
+          base64: toBase64(text),
+          data,
+          summary,
+        };
+        setJsonContext({
+          name: payload.name,
+          sizeBytes: payload.sizeBytes,
+          rawText: payload.rawText,
+          preview: payload.preview,
+          base64: payload.base64,
+        });
+        setSessionJsonData(payload.data);
+        setSessionJsonSummary(payload.summary);
+        setJsonError('');
+        saveJsonForSession(activeSessionId || 'new', payload);
+      } catch {
+        setJsonError('Invalid JSON file. Please upload a valid .json file.');
       }
     }
     if (imageFiles.length > 0) {
@@ -320,7 +582,7 @@ export default function Chat({ username, onLogout }) {
 
   const handleSend = async () => {
     const text = input.trim();
-    if ((!text && !images.length && !csvContext) || streaming || !activeSessionId) return;
+    if ((!text && !images.length && !csvContext && !jsonContext) || streaming || !activeSessionId) return;
 
     // Lazily create the session in DB on the very first message
     let sessionId = activeSessionId;
@@ -331,31 +593,84 @@ export default function Chat({ username, onLogout }) {
       justCreatedSessionRef.current = true; // tell useEffect to skip the reload
       setActiveSessionId(id);
       setSessions((prev) => [{ id, agent: 'lisa', title, createdAt: new Date().toISOString(), messageCount: 0 }, ...prev]);
+      if (jsonContext) {
+        const stored = loadJsonForSession('new');
+        if (stored) saveJsonForSession(id, stored);
+      }
     }
 
     // ── Routing intent (computed first so we know whether Python/base64 is needed) ──
     // PYTHON_ONLY = things the client tools genuinely cannot produce
     const PYTHON_ONLY_KEYWORDS = /\b(regression|scatter|histogram|seaborn|matplotlib|numpy|time.?series|heatmap|box.?plot|violin|distribut|linear.?model|logistic|forecast|trend.?line)\b/i;
+    const IMAGE_GEN_KEYWORDS = /\b(generate|create|make|design|draw|render)\b[\s\S]*\b(image|picture|art|poster|logo|illustration|thumbnail)\b/i;
+    const PLOT_TIME_KEYWORDS = /\b(plot|chart|graph|visuali[sz]e|show)\b[\s\S]*\b(time|over time|timeline|date)\b/i;
+    const PLAY_VIDEO_KEYWORDS = /\b(play|open)\b[\s\S]*\b(video)\b/i;
+    const JSON_STATS_KEYWORDS = /\b(stat|stats|statistics|average|mean|median|std|standard deviation|distribution|min|max)\b/i;
     const wantPythonOnly = PYTHON_ONLY_KEYWORDS.test(text);
     const wantCode = CODE_KEYWORDS.test(text) && !sessionCsvRows;
+    const wantImageGeneration = IMAGE_GEN_KEYWORDS.test(text || '');
+    const wantMetricVsTimePlot = PLOT_TIME_KEYWORDS.test(text || '');
+    const wantPlayVideo = PLAY_VIDEO_KEYWORDS.test(text || '');
+    const wantJsonStats = JSON_STATS_KEYWORDS.test(text || '');
     const capturedCsv = csvContext;
-    const hasCsvInSession = !!sessionCsvRows || !!capturedCsv;
+    const capturedJson = jsonContext;
     // Base64 is only worth sending when Gemini will actually run Python
     const needsBase64 = !!capturedCsv && wantPythonOnly;
     // Mode selection:
     //   useTools        — CSV loaded + no Python needed → client-side JS tools (free, fast)
     //   useCodeExecution — Python explicitly needed (regression, histogram, etc.)
     //   else            — Google Search streaming (also used for "tell me about this file")
-    const useTools = !!sessionCsvRows && !wantPythonOnly && !wantCode && !capturedCsv;
+    const useTools =
+      ((!!sessionCsvRows && !wantPythonOnly && !wantCode && !capturedCsv) ||
+        wantImageGeneration ||
+        (!!sessionJsonData && (wantMetricVsTimePlot || wantPlayVideo || wantJsonStats)));
     const useCodeExecution = wantPythonOnly || wantCode;
 
     // ── Build prompt ─────────────────────────────────────────────────────────
     // sessionSummary: auto-computed column stats, included with every message
     const sessionSummary = csvDataSummary || '';
+    const userContextBlock = `[User profile]
+Username: ${username}
+First Name: ${firstName || '(unknown)'}
+Last Name: ${lastName || '(unknown)'}
+Display Name: ${displayName}
+
+Use this profile context when you respond.`;
     // slimCsv: key columns only (text, type, metrics, engagement) as plain readable CSV
     // ~6-10k tokens — Gemini reads it directly so it can answer from context or call tools
     const slimCsvBlock = sessionSlimCsv
       ? `\n\nFull dataset (key columns):\n\`\`\`csv\n${sessionSlimCsv}\n\`\`\``
+      : '';
+
+    const jsonSummaryBlock = sessionJsonSummary
+      ? `[JSON file loaded]\n${sessionJsonSummary}\n\n`
+      : '';
+    const jsonPrefix = capturedJson
+      ? useCodeExecution
+        ? `[JSON File: "${capturedJson.name}" | ${capturedJson.sizeBytes} chars]
+
+${jsonSummaryBlock}
+IMPORTANT — to load the full JSON in Python use:
+\`\`\`python
+import json, base64
+data = json.loads(base64.b64decode("${capturedJson.base64}").decode("utf-8"))
+\`\`\`
+
+---
+
+`
+        : `[JSON File: "${capturedJson.name}" | ${capturedJson.sizeBytes} chars]
+
+${jsonSummaryBlock}Preview:
+\`\`\`json
+${capturedJson.preview}
+\`\`\`
+
+---
+
+`
+      : sessionJsonSummary
+      ? `[JSON file loaded]\n${sessionJsonSummary}\n\n---\n\n`
       : '';
 
     const csvPrefix = capturedCsv
@@ -388,8 +703,17 @@ ${sessionSummary}${slimCsvBlock}
 
     // userContent  — displayed in bubble and stored in MongoDB (never contains base64)
     // promptForGemini — sent to the Gemini API (may contain the full prefix)
-    const userContent = text || (images.length ? '(Image)' : '(CSV attached)');
-    const promptForGemini = csvPrefix + (text || (images.length ? 'What do you see in this image?' : 'Please analyze this CSV data.'));
+    const userContent = text || (images.length ? '(Image)' : capturedJson ? '(JSON attached)' : '(CSV attached)');
+    const promptForGemini =
+      `${userContextBlock}\n\n` +
+      csvPrefix +
+      jsonPrefix +
+      (text ||
+        (images.length
+          ? 'What do you see in this image?'
+          : capturedJson
+          ? 'Please analyze this JSON data.'
+          : 'Please analyze this CSV data.'));
 
     const userMsg = {
       id: `u-${Date.now()}`,
@@ -398,6 +722,7 @@ ${sessionSummary}${slimCsvBlock}
       timestamp: new Date().toISOString(),
       images: [...images],
       csvName: capturedCsv?.name || null,
+      jsonName: capturedJson?.name || null,
     };
 
     setMessages((m) => [...m, userMsg]);
@@ -405,6 +730,7 @@ ${sessionSummary}${slimCsvBlock}
     const capturedImages = [...images];
     setImages([]);
     setCsvContext(null);
+    setJsonContext(null);
     setStreaming(true);
 
     // Store display text only — base64 is never persisted
@@ -430,20 +756,125 @@ ${sessionSummary}${slimCsvBlock}
     let structuredParts = null;
     let toolCharts = [];
     let toolCalls = [];
+    let generatedImages = [];
 
     try {
       if (useTools) {
         // ── Function-calling path: Gemini picks tool + args, JS executes ──────
         console.log('[Chat] useTools=true | rows:', sessionCsvRows.length, '| headers:', sessionCsvHeaders);
-        const { text: answer, charts: returnedCharts, toolCalls: returnedCalls } = await chatWithCsvTools(
+        const {
+          text: answer,
+          charts: returnedCharts,
+          toolCalls: returnedCalls,
+          generatedImages: returnedGeneratedImages,
+        } = await chatWithCsvTools(
           history,
           promptForGemini,
           sessionCsvHeaders,
-          (toolName, args) => executeTool(toolName, args, sessionCsvRows)
+          { username, firstName, lastName, displayName },
+          async (toolName, args) => {
+            if (toolName === 'generateImage') {
+              const anchorImage = capturedImages[0] || null;
+              const generated = await generateImageWithAnchor(args?.prompt || text, anchorImage);
+              return {
+                _generatedImage: generated,
+              };
+            }
+            if (toolName === 'plot_metric_vs_time') {
+              const videos = extractChannelVideos(sessionJsonData);
+              if (!videos.length) {
+                return { error: 'No channel JSON videos found. Upload a channel JSON file first.' };
+              }
+              const requestedMetric = args?.metric || args?.field || args?.column;
+              const sample = videos.find((v) => v && typeof v === 'object') || {};
+              const metricField = resolveObjectKey(sample, requestedMetric);
+              const parsed = videos
+                .map((v) => {
+                  const dateRaw = v.release_date || v.releaseDate || v.published_at || v.publishedAt || v.upload_date;
+                  const t = Date.parse(dateRaw);
+                  const rawVal = Number(v[metricField]);
+                  if (!Number.isFinite(t) || !Number.isFinite(rawVal)) return null;
+                  return {
+                    time: new Date(t).toISOString(),
+                    value: rawVal,
+                    title: v.title || 'Untitled video',
+                    metricField,
+                    video_url: v.video_url || v.url || '',
+                  };
+                })
+                .filter(Boolean)
+                .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+              if (!parsed.length) {
+                return {
+                  error:
+                    `Could not build plot for metric "${requestedMetric}". ` +
+                    'Ensure it is a numeric field such as view_count, like_count, or comment_count.',
+                };
+              }
+              return {
+                _chartType: 'metric_vs_time',
+                metricField,
+                data: parsed,
+              };
+            }
+            if (toolName === 'play_video') {
+              const videos = extractChannelVideos(sessionJsonData);
+              const { video, reason } = pickVideoFromQuery(videos, args?.query || text);
+              if (!video) return { error: reason || 'No matching video found.' };
+              const videoUrl = video.video_url || video.url || '';
+              const id = getVideoIdFromUrl(videoUrl);
+              const thumbnailUrl =
+                video.thumbnail ||
+                video.thumbnail_url ||
+                (id ? `https://img.youtube.com/vi/${id}/hqdefault.jpg` : null);
+              return {
+                _videoCard: {
+                  title: video.title || 'Untitled video',
+                  thumbnailUrl,
+                  videoUrl,
+                  reason,
+                  viewCount: Number(video.view_count || 0),
+                },
+              };
+            }
+            if (toolName === 'compute_stats_json') {
+              const videos = extractChannelVideos(sessionJsonData);
+              if (!videos.length) {
+                return { error: 'No channel JSON videos found. Upload a channel JSON file first.' };
+              }
+              const requestedField = args?.field || args?.column || args?.metric;
+              const sample = videos.find((v) => v && typeof v === 'object') || {};
+              const resolvedField = resolveObjectKey(sample, requestedField);
+              const values = videos
+                .map((v) => {
+                  if (normalizeKey(resolvedField) === 'duration') {
+                    return parseDurationToSeconds(v[resolvedField] ?? v.duration);
+                  }
+                  const n = Number(v[resolvedField]);
+                  return Number.isFinite(n) ? n : null;
+                })
+                .filter((n) => Number.isFinite(n));
+              const stats = computeNumericStats(values);
+              if (!stats) {
+                return {
+                  error:
+                    `No numeric values found for field "${requestedField}". ` +
+                    'Try a numeric field like view_count, like_count, comment_count, or duration.',
+                };
+              }
+              return {
+                field: resolvedField,
+                ...(normalizeKey(resolvedField) === 'duration' ? { unit: 'seconds' } : {}),
+                ...stats,
+              };
+            }
+            return executeTool(toolName, args, sessionCsvRows || []);
+          }
         );
         fullContent = answer;
         toolCharts = returnedCharts || [];
         toolCalls = returnedCalls || [];
+        generatedImages = returnedGeneratedImages || [];
         console.log('[Chat] returnedCharts:', JSON.stringify(toolCharts));
         console.log('[Chat] toolCalls:', toolCalls.map((t) => t.name));
         setMessages((m) =>
@@ -454,13 +885,20 @@ ${sessionSummary}${slimCsvBlock}
                   content: fullContent,
                   charts: toolCharts.length ? toolCharts : undefined,
                   toolCalls: toolCalls.length ? toolCalls : undefined,
+                  generatedImages: generatedImages.length ? generatedImages : undefined,
                 }
               : msg
           )
         );
       } else {
         // ── Streaming path: code execution or search ─────────────────────────
-        for await (const chunk of streamChat(history, promptForGemini, imageParts, useCodeExecution)) {
+        for await (const chunk of streamChat(
+          history,
+          promptForGemini,
+          imageParts,
+          useCodeExecution,
+          { username, firstName, lastName, displayName }
+        )) {
           if (abortRef.current) break;
           if (chunk.type === 'text') {
             fullContent += chunk.text;
@@ -515,6 +953,15 @@ ${sessionSummary}${slimCsvBlock}
   };
 
   const removeImage = (i) => setImages((prev) => prev.filter((_, idx) => idx !== i));
+  const toImageDataUrl = (img) => `data:${img.mimeType};base64,${img.data}`;
+  const downloadGeneratedImage = (img, idx = 1) => {
+    const link = document.createElement('a');
+    link.href = toImageDataUrl(img);
+    link.download = `generated-image-${idx}.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId);
 
@@ -575,7 +1022,7 @@ ${sessionSummary}${slimCsvBlock}
         </div>
 
         <div className="sidebar-footer">
-          <span className="sidebar-username">{username}</span>
+          <span className="sidebar-username">{displayName}</span>
           <button onClick={onLogout} className="sidebar-logout">
             Log out
           </button>
@@ -598,7 +1045,7 @@ ${sessionSummary}${slimCsvBlock}
           {messages.map((m) => (
             <div key={m.id} className={`chat-msg ${m.role}`}>
               <div className="chat-msg-meta">
-                <span className="chat-msg-role">{m.role === 'user' ? username : 'Lisa'}</span>
+                <span className="chat-msg-role">{m.role === 'user' ? displayName : 'Lisa'}</span>
                 <span className="chat-msg-time">
                   {new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
@@ -608,6 +1055,11 @@ ${sessionSummary}${slimCsvBlock}
               {m.csvName && (
                 <div className="msg-csv-badge">
                   📄 {m.csvName}
+                </div>
+              )}
+              {m.jsonName && (
+                <div className="msg-csv-badge">
+                  🧩 {m.jsonName}
                 </div>
               )}
 
@@ -663,6 +1115,61 @@ ${sessionSummary}${slimCsvBlock}
                 </details>
               )}
 
+              {m.toolCalls?.some((tc) => tc.result?._videoCard) && (
+                <div className="video-cards-wrap">
+                  {m.toolCalls
+                    .filter((tc) => tc.result?._videoCard)
+                    .map((tc, vi) => (
+                      <a
+                        key={vi}
+                        className="video-card"
+                        href={tc.result._videoCard.videoUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {tc.result._videoCard.thumbnailUrl && (
+                          <img
+                            src={tc.result._videoCard.thumbnailUrl}
+                            alt={tc.result._videoCard.title}
+                            className="video-card-thumb"
+                          />
+                        )}
+                        <div className="video-card-body">
+                          <div className="video-card-title">{tc.result._videoCard.title}</div>
+                          <div className="video-card-meta">
+                            {tc.result._videoCard.reason}
+                            {tc.result._videoCard.viewCount
+                              ? ` · ${Number(tc.result._videoCard.viewCount).toLocaleString()} views`
+                              : ''}
+                          </div>
+                        </div>
+                      </a>
+                    ))}
+                </div>
+              )}
+
+              {m.generatedImages?.length > 0 && (
+                <div className="generated-images-wrap">
+                  {m.generatedImages.map((img, gi) => (
+                    <div key={gi} className="generated-image-card">
+                      <img
+                        src={toImageDataUrl(img)}
+                        alt={`Generated ${gi + 1}`}
+                        className="generated-image"
+                        onClick={() => setLightboxImage(img)}
+                      />
+                      <button
+                        type="button"
+                        className="generated-image-download"
+                        onClick={() => downloadGeneratedImage(img, gi + 1)}
+                      >
+                        Download
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Engagement charts from tool calls */}
               {m.charts?.map((chart, ci) =>
                 chart._chartType === 'engagement' ? (
@@ -670,6 +1177,14 @@ ${sessionSummary}${slimCsvBlock}
                     key={ci}
                     data={chart.data}
                     metricColumn={chart.metricColumn}
+                  />
+                ) : chart._chartType === 'metric_vs_time' ? (
+                  <MetricVsTimeChart
+                    key={ci}
+                    chart={chart}
+                    onOpen={() => setLightboxChart(chart)}
+                    showDownload={false}
+                    height={290}
                   />
                 ) : null
               )}
@@ -699,7 +1214,7 @@ ${sessionSummary}${slimCsvBlock}
           <div ref={bottomRef} />
         </div>
 
-        {dragOver && <div className="chat-drop-overlay">Drop CSV or images here</div>}
+        {dragOver && <div className="chat-drop-overlay">Drop CSV, JSON, or images here</div>}
 
         {/* ── Input area ── */}
         <div className="chat-input-area">
@@ -714,6 +1229,26 @@ ${sessionSummary}${slimCsvBlock}
               <button className="csv-chip-remove" onClick={() => setCsvContext(null)} aria-label="Remove CSV">×</button>
             </div>
           )}
+          {jsonContext && (
+            <div className="csv-chip">
+              <span className="csv-chip-icon">🧩</span>
+              <span className="csv-chip-name">{jsonContext.name}</span>
+              <span className="csv-chip-meta">{Math.round((jsonContext.sizeBytes || 0) / 1024)} KB</span>
+              <button
+                className="csv-chip-remove"
+                onClick={() => {
+                  setJsonContext(null);
+                  setSessionJsonData(null);
+                  setSessionJsonSummary('');
+                  saveJsonForSession(activeSessionId || 'new', null);
+                }}
+                aria-label="Remove JSON"
+              >
+                ×
+              </button>
+            </div>
+          )}
+          {jsonError && <div className="auth-error">{jsonError}</div>}
 
           {/* Image previews */}
           {images.length > 0 && (
@@ -731,7 +1266,7 @@ ${sessionSummary}${slimCsvBlock}
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*,.csv,text/csv"
+            accept="image/*,.csv,text/csv,.json,application/json"
             multiple
             style={{ display: 'none' }}
             onChange={handleFileSelect}
@@ -764,13 +1299,44 @@ ${sessionSummary}${slimCsvBlock}
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!input.trim() && !images.length && !csvContext}
+                disabled={!input.trim() && !images.length && !csvContext && !jsonContext}
               >
                 Send
               </button>
             )}
           </div>
         </div>
+        {lightboxChart && (
+          <div className="image-lightbox" onClick={() => setLightboxChart(null)}>
+            <div className="image-lightbox-inner chart-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+              <MetricVsTimeChart
+                chart={lightboxChart}
+                showDownload
+                height={460}
+              />
+              <div className="image-lightbox-actions">
+                <button type="button" onClick={() => setLightboxChart(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {lightboxImage && (
+          <div className="image-lightbox" onClick={() => setLightboxImage(null)}>
+            <div className="image-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+              <img src={toImageDataUrl(lightboxImage)} alt="Generated enlarged" />
+              <div className="image-lightbox-actions">
+                <button type="button" onClick={() => downloadGeneratedImage(lightboxImage, 1)}>
+                  Download
+                </button>
+                <button type="button" onClick={() => setLightboxImage(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         </>
       </div>
     </div>

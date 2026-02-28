@@ -3,6 +3,12 @@ const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
 const bcrypt = require('bcryptjs');
 const cors = require('cors');
+const {
+  clampMaxVideos,
+  validateChannelUrl,
+  startChannelDownloadJob,
+  getChannelDownloadJob,
+} = require('./youtubeDownload');
 
 const app = express();
 app.use(cors());
@@ -43,20 +49,62 @@ app.get('/api/status', async (req, res) => {
   }
 });
 
+// ── YouTube Channel Download ──────────────────────────────────────────────────
+
+app.post('/api/youtube/channel-download', (req, res) => {
+  try {
+    const { channelUrl, maxVideos } = req.body || {};
+    if (!validateChannelUrl(channelUrl)) {
+      return res.status(400).json({ error: 'Please provide a valid YouTube channel URL.' });
+    }
+    const safeMaxVideos = clampMaxVideos(maxVideos);
+    const jobId = startChannelDownloadJob(channelUrl, safeMaxVideos);
+    return res.json({ ok: true, jobId });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/youtube/channel-download/:jobId', (req, res) => {
+  const job = getChannelDownloadJob(req.params.jobId);
+  if (!job) return res.status(404).json({ error: 'Download job not found' });
+  return res.json({
+    id: job.id,
+    status: job.status,
+    progress: job.progress,
+    current: job.current,
+    total: job.total,
+    message: job.message,
+    error: job.error,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+    result: job.status === 'done' ? job.result : null,
+  });
+});
+
 // ── Users ────────────────────────────────────────────────────────────────────
 
 app.post('/api/users', async (req, res) => {
   try {
-    const { username, password, email } = req.body;
+    const { username, password, email, firstName, lastName } = req.body;
     if (!username || !password)
       return res.status(400).json({ error: 'Username and password required' });
+    if (!firstName || !lastName)
+      return res.status(400).json({ error: 'First name and last name required' });
     const name = String(username).trim().toLowerCase();
+    const safeFirstName = String(firstName).trim();
+    const safeLastName = String(lastName).trim();
+    if (!safeFirstName || !safeLastName) {
+      return res.status(400).json({ error: 'First name and last name required' });
+    }
     const existing = await db.collection('users').findOne({ username: name });
     if (existing) return res.status(400).json({ error: 'Username already exists' });
     const hashed = await bcrypt.hash(password, 10);
     await db.collection('users').insertOne({
       username: name,
       password: hashed,
+      firstName: safeFirstName,
+      lastName: safeLastName,
       email: email ? String(email).trim().toLowerCase() : null,
       createdAt: new Date().toISOString(),
     });
@@ -76,7 +124,12 @@ app.post('/api/users/login', async (req, res) => {
     if (!user) return res.status(401).json({ error: 'User not found' });
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return res.status(401).json({ error: 'Invalid password' });
-    res.json({ ok: true, username: name });
+    res.json({
+      ok: true,
+      username: name,
+      firstName: user.firstName || '',
+      lastName: user.lastName || '',
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

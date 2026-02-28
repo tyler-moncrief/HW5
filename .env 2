@@ -1,0 +1,7 @@
+# Gemini API (required for chat)
+# Get at https://aistudio.google.com/apikey
+REACT_APP_GEMINI_API_KEY=AIzaSyBuQOOKyWJFHF9VefLNJV8dqeaEn59AMy8
+
+# MongoDB Atlas connection string (required)
+# Format: 
+REACT_APP_MONGODB_URI=mongodb+srv://tyler_moncrief:Homework5@homework5.uya4dj1.mongodb.net/?retryWrites=true&w=majority&appName=Homework5

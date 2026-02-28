@@ -5,3 +5,36 @@
 .App {
   min-height: 100vh;
 }
+
+.app-auth-shell {
+  min-height: 100vh;
+}
+
+.app-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.7rem 1rem;
+  background: rgba(7, 12, 22, 0.9);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(8px);
+}
+
+.app-tab {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+  padding: 0.45rem 0.8rem;
+  background: rgba(255, 255, 255, 0.05);
+  color: #f5f8ff;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.app-tab.active {
+  background: #6fa8ff;
+  color: #0b1324;
+  border-color: transparent;
+  font-weight: 700;
+}
